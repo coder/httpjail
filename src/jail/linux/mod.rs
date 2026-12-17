@@ -11,6 +11,7 @@ use super::JailConfig;
 use crate::sys_resource::{ManagedResource, SystemResource};
 use anyhow::{Context, Result};
 use resources::{NFTable, NetnsResolv, NetworkNamespace, VethPair};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus};
 use tracing::{debug, info, warn};
@@ -21,6 +22,64 @@ use tracing::{debug, info, warn};
 /// Format an IP address array as a string
 pub fn format_ip(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+/// External tools the strong jail shells out to, as (path, package, purpose).
+///
+/// These mirror the prerequisites documented in docs/guide/platform-support.md.
+const REQUIRED_TOOLS: &[(&str, &str, &str)] = &[
+    (
+        "/usr/sbin/ip",
+        "iproute2",
+        "network namespace and interface setup",
+    ),
+    ("/usr/sbin/nft", "nftables", "firewall and NAT rules"),
+    (
+        "/usr/bin/unshare",
+        "util-linux",
+        "entering the network namespace",
+    ),
+    (
+        "/usr/bin/setpriv",
+        "util-linux",
+        "dropping privileges to the invoking user",
+    ),
+];
+
+/// Whether an external tool is present at its absolute path and executable.
+fn tool_is_available(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
+/// Build the error reported when `missing` required tools are absent.
+fn missing_tools_error(missing: &[(&str, &str, &str)]) -> anyhow::Error {
+    let list = missing
+        .iter()
+        .map(|(path, package, purpose)| format!("  - {path} ({package}): {purpose}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    anyhow::anyhow!(
+        "Linux strong mode requires these tools, which were not found:\n{list}\n\n\
+         This is common in minimal container images. Install them with your package \
+         manager (iproute2, nftables, util-linux), or use --weak mode for \
+         environment-only isolation that needs no extra tools."
+    )
+}
+
+/// Verify that all required tools are available, using `is_available` as the
+/// presence check so the logic can be unit-tested without touching the
+/// filesystem.
+fn check_tools(is_available: impl Fn(&str) -> bool) -> Result<()> {
+    let missing: Vec<_> = REQUIRED_TOOLS
+        .iter()
+        .copied()
+        .filter(|(path, _, _)| !is_available(path))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing_tools_error(&missing))
+    }
 }
 
 /// Linux jail implementation using network namespaces
@@ -574,6 +633,10 @@ impl Jail for LinuxJail {
         Self::check_root()?;
         Self::validate_invoking_user()?;
 
+        // Fail fast with actionable guidance when tools are missing (common in
+        // minimal containers) instead of obscure exec errors deeper in setup.
+        check_tools(tool_is_available)?;
+
         // Create network namespace
         self.create_namespace()?;
 
@@ -644,9 +707,17 @@ impl Jail for LinuxJail {
         // Propagate failures instead of relying on Drop (which can only log them).
         // Only remove the namespace name after deleting host-side resources.
         NetnsResolv::for_existing(jail_id).cleanup()?;
-        NFTable::for_existing(jail_id).cleanup()?;
-        VethPair::for_existing(jail_id).cleanup()?;
-        NetworkNamespace::for_existing(jail_id).cleanup()?;
+
+        // The remaining resources are torn down via ip/nft. If those tools are
+        // missing (e.g. minimal containers) skip them instead of failing with
+        // exec errors that would mask the real setup problem.
+        if tool_is_available("/usr/sbin/ip") && tool_is_available("/usr/sbin/nft") {
+            NFTable::for_existing(jail_id).cleanup()?;
+            VethPair::for_existing(jail_id).cleanup()?;
+            NetworkNamespace::for_existing(jail_id).cleanup()?;
+        } else {
+            debug!("Skipping ip/nft orphan cleanup: required tools are missing");
+        }
         Ok(())
     }
 }
@@ -667,5 +738,38 @@ impl Clone for LinuxJail {
             guest_cidr: self.guest_cidr.clone(),
             subnet_cidr: self.subnet_cidr.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_tools_reports_every_missing_tool_with_a_fix() {
+        // Nothing available: the error must name each tool, its package, and
+        // point at the --weak fallback (issue #74).
+        let err = check_tools(|_| false).unwrap_err().to_string();
+        for (path, package, _) in REQUIRED_TOOLS {
+            assert!(err.contains(path), "missing {path} in error:\n{err}");
+            assert!(err.contains(package), "missing {package} in error:\n{err}");
+        }
+        assert!(
+            err.contains("--weak"),
+            "missing --weak hint in error:\n{err}"
+        );
+
+        // Everything available: setup proceeds past the check.
+        check_tools(|_| true).unwrap();
+
+        // Partially available: only the absent tools are reported.
+        let err = check_tools(|path| path != "/usr/sbin/nft")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("/usr/sbin/nft"));
+        assert!(
+            !err.contains("/usr/sbin/ip"),
+            "present tool reported missing:\n{err}"
+        );
     }
 }

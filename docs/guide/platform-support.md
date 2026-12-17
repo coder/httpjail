@@ -44,6 +44,10 @@ Direct IP traffic isolation uses namespaces and nftables. Native strong mode den
 - `sudo` from a non-root user (direct-root invocation is refused)
 - Docker mode: Docker CLI at `/usr/bin/docker`
 
+When any of these tools is missing, httpjail fails immediately with an error
+naming it and suggesting `--weak` mode as a fallback. This is common in minimal
+container images that do not ship `iproute2` or `nftables`.
+
 ### How It Works
 
 - Creates isolated network namespace
