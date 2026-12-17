@@ -67,7 +67,7 @@ This profile provides reasonable performance with significantly faster build tim
 
 - Linux kernel 3.8+ (for network namespaces)
 - Root privileges (for network namespace creation)
-- iptables (for traffic redirection)
+- nftables (for traffic redirection)
 
 ### macOS
 
